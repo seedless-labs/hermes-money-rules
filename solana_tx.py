@@ -211,9 +211,10 @@ def memo_ix(text: str) -> Instruction:
 
 
 def build_pay(helper: Keypair, owner: Pubkey, payments: list[tuple[Pubkey, int]], fee: int, relay: dict,
-              blockhash: str, create_for: list[Pubkey] = (), memo: Optional[str] = None) -> str:
+              blockhash: str, create_for: list[Pubkey] = (), memo: Optional[str] = None, sign: bool = True) -> str:
     """one tx: create missing usdc accounts (relay funds them), pay each recipient from the owner's usdc as delegate,
-    pay the relay fee, all signed by the helper. returns base64 wire with the relay's signature left empty."""
+    pay the relay fee, all signed by the helper. returns base64 wire with the relay's signature left empty.
+    sign=False leaves the helper's empty too: enough for a quote, and nobody can send it."""
     if not 1 <= len(payments) <= 4:
         raise MoneyError("one payment run can pay 1 to 4 people")
     payer = Pubkey.from_string(relay["payer"])
@@ -231,7 +232,7 @@ def build_pay(helper: Keypair, owner: Pubkey, payments: list[tuple[Pubkey, int]]
     sig = helper.sign_message(to_bytes_versioned(msg))
     keys = list(msg.account_keys)
     n = msg.header.num_required_signatures
-    sigs = [sig if keys[i] == helper.pubkey() else Signature.default() for i in range(n)]
+    sigs = [sig if sign and keys[i] == helper.pubkey() else Signature.default() for i in range(n)]
     return base64.b64encode(bytes(VersionedTransaction.populate(msg, sigs))).decode()
 
 
@@ -262,9 +263,8 @@ def send_pay(c: Client, helper: Keypair, owner: Pubkey, payments: list[tuple[Pub
         raise MoneyError("hermes isn't connected to this wallet anymore. run /money connect")
     for attempt in range(2):
         bh = c.rpc("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"]
-        wire = build_pay(helper, owner, payments, fee, relay, bh, create, memo)
         try:
-            q = c.relay_post(wire, dry=True)
+            q = c.relay_post(build_pay(helper, owner, payments, fee, relay, bh, create, memo, sign=False), dry=True)
         except MoneyError as e:
             if getattr(e, "fee", None):
                 fee = _fee_ok(e.fee, max_fee)  # type: ignore[attr-defined]
@@ -272,12 +272,12 @@ def send_pay(c: Client, helper: Keypair, owner: Pubkey, payments: list[tuple[Pub
             raise
         if int(q["fee"]) > fee:
             fee = _fee_ok(q["fee"], max_fee)
-            wire = build_pay(helper, owner, payments, fee, relay, bh, create, memo)
         if total + fee > acct["allowance"]:
             raise MoneyError(f"over your cap: {usd(total + fee)} needed, {usd(acct['allowance'])} left. "
                              "run /money connect to set a new cap")
         if total + fee > acct["balance"]:
             raise MoneyError(f"not enough usdc: {usd(total + fee)} needed, {usd(acct['balance'])} in your wallet")
+        wire = build_pay(helper, owner, payments, fee, relay, bh, create, memo)
         try:
             r = c.relay_post(wire)
             return {"signature": r["signature"], "fee": fee}

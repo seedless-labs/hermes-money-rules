@@ -187,19 +187,24 @@ class Store:
 
     # ---- spend + log ----
 
-    def spent_today(self) -> int:
-        day = time.strftime("%Y-%m-%d", time.gmtime())
-        d = self.get("spent", {})
-        return int(d.get(day, 0))
+    @staticmethod
+    def today() -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime())
 
-    def add_spent(self, micro: int, cap: Optional[int] = None) -> bool:
-        """count micro toward today's spend in one transaction. with a cap, refuses (false) when it would go over."""
-        day = time.strftime("%Y-%m-%d", time.gmtime())
+    def spent_today(self) -> int:
+        return int(self.get("spent", {}).get(self.today(), 0))
+
+    def add_spent(self, micro: int, cap: Optional[int] = None, day: Optional[str] = None) -> bool:
+        """count micro toward today's spend in one transaction. with a cap, refuses (false) when it would go over.
+        a correction names the day it was reserved on: once that day is over there is nothing left to correct."""
+        now_day = self.today()
+        if day is not None and day != now_day:
+            return True
         with self.tx():
-            now = int(self.get("spent", {}).get(day, 0))
+            now = int(self.get("spent", {}).get(now_day, 0))
             if cap is not None and now + int(micro) > cap:
                 return False
-            self.put("spent", {day: max(0, now + int(micro))})
+            self.put("spent", {now_day: max(0, now + int(micro))})
             return True
 
     def bump(self, k: str, n: int) -> None:
