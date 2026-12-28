@@ -36,6 +36,10 @@ class MoneyError(Exception):
     """a failure with a message fit to show the user as is."""
 
 
+class MaybeSent(MoneyError):
+    """the relay got the signed payment but never clearly refused it, so it may be on chain."""
+
+
 # ---- amounts ----
 
 def to_micro(value: Any) -> int:
@@ -121,6 +125,7 @@ class Client:
         if code != 200:
             err = MoneyError(j.get("error", f"relay said {code}"))
             err.fee = j.get("fee")  # type: ignore[attr-defined]
+            err.code = code  # type: ignore[attr-defined]
             raise err
         return j
 
@@ -276,7 +281,10 @@ def send_pay(c: Client, helper: Keypair, owner: Pubkey, payments: list[tuple[Pub
         try:
             r = c.relay_post(wire)
             return {"signature": r["signature"], "fee": fee}
-        except MoneyError as e:
+        except Exception as e:
+            if not 400 <= getattr(e, "code", 0) < 500:  # only a 4xx is a refusal; a timeout, 5xx or odd reply is not
+                raise MaybeSent("the relay didn't confirm this payment. it may have gone out: check your wallet "
+                                "history before you send it again. it still counts toward today's limit") from e
             if attempt == 0 and "expired" in str(e):
                 continue
             raise

@@ -12,13 +12,13 @@ from typing import Callable, Optional
 
 try:
     from . import rules as R
-    from .solana_tx import (DEFAULT_MAX_ACCOUNT_FEE, DEFAULT_MAX_FEE, Client, MoneyError, pubkey, send_pay, usd,
-                            pay_link, usdc_account)
+    from .solana_tx import (DEFAULT_MAX_ACCOUNT_FEE, DEFAULT_MAX_FEE, Client, MaybeSent, MoneyError, pubkey, send_pay,
+                            usd, pay_link, usdc_account)
     from .store import Store
 except ImportError:  # run as plain modules (tests)
     import rules as R  # type: ignore
-    from solana_tx import (DEFAULT_MAX_ACCOUNT_FEE, DEFAULT_MAX_FEE, Client, MoneyError, pubkey, send_pay, usd,  # type: ignore
-                           pay_link, usdc_account)
+    from solana_tx import (DEFAULT_MAX_ACCOUNT_FEE, DEFAULT_MAX_FEE, Client, MaybeSent, MoneyError, pubkey, send_pay,  # type: ignore
+                           usd, pay_link, usdc_account)
     from store import Store  # type: ignore
 
 try:
@@ -90,14 +90,20 @@ class Money:
             try:
                 r = send_pay(self.client, self.store.helper(), pubkey(owner), [(pubkey(t), m) for t, m in payments],
                              memo or None, max_fee=ceiling)
-            except BaseException:
+            except MaybeSent:  # it may be on chain: keep it counted
+                raise
+            except Exception:  # nothing went out. an interrupt is not caught, so it stays counted too
                 self.store.add_spent(-(total + ceiling))
                 raise
-            self.store.add_spent(int(r["fee"]) - ceiling)
-            what = ", ".join(f"{usd(m)} to {self.name(t)}" for t, m in payments)
-            self.store.log(f"paid {what}" + (f" ({why})" if why else ""), r["signature"])
-            self.store.bump("paid_since_tick", total + int(r["fee"]))
-            self.notify(f"paid {what}. fee {usd(r['fee'])}. {tx_link(r['signature'])}")
+            try:
+                self.store.add_spent(int(r["fee"]) - ceiling)
+                what = ", ".join(f"{usd(m)} to {self.name(t)}" for t, m in payments)
+                self.store.log(f"paid {what}" + (f" ({why})" if why else ""), r["signature"])
+                self.store.bump("paid_since_tick", total + int(r["fee"]))
+                self.notify(f"paid {what}. fee {usd(r['fee'])}. {tx_link(r['signature'])}")
+            except Exception as e:  # already sent: never let this look like a payment that failed
+                raise MaybeSent(f"the relay sent this payment but it couldn't be recorded here ({e}). "
+                                f"{tx_link(r['signature'])}") from e
             return {"paid": r["signature"], "fee": r["fee"]}
 
 

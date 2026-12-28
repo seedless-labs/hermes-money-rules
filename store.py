@@ -155,11 +155,11 @@ class Store:
                                 (payto, amount, memo, reason, time.time()))
             return int(c.lastrowid)
 
-    def pending(self, pid: Optional[int] = None) -> Any:
+    def pending(self, pid: Optional[int] = None, status: str = "waiting") -> Any:
         if pid is not None:
             r = self.db.execute("select * from pending where id=?", (pid,)).fetchone()
             return dict(r) if r else None
-        return [dict(r) for r in self.db.execute("select * from pending where status='waiting' order by id")]
+        return [dict(r) for r in self.db.execute("select * from pending where status=? order by id", (status,))]
 
     def set_pending(self, pid: int, status: str, sig: Optional[str] = None) -> None:
         with self.lock:

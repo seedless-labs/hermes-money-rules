@@ -9,23 +9,25 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import time
 import uuid
 from typing import Any, Optional
 
 try:
     from . import rules as R
-    from .solana_tx import DEFAULT_BASE, Client, MoneyError, new_reference, pay_link, pubkey, to_micro, usd
+    from .solana_tx import DEFAULT_BASE, Client, MaybeSent, MoneyError, new_reference, pay_link, pubkey, to_micro, usd
     from .store import Store
     from .watcher import Money, Watcher, short, tx_link
 except ImportError:  # run as plain modules (tests)
     import rules as R  # type: ignore
-    from solana_tx import DEFAULT_BASE, Client, MoneyError, new_reference, pay_link, pubkey, to_micro, usd  # type: ignore
+    from solana_tx import DEFAULT_BASE, Client, MaybeSent, MoneyError, new_reference, pay_link, pubkey, to_micro, usd  # type: ignore
     from store import Store  # type: ignore
     from watcher import Money, Watcher, short, tx_link  # type: ignore
 
 log = logging.getLogger("money-rules")
 
 DEFAULT_AUTO_LIMIT = 0  # agent-started payments always wait for a yes unless you /money allow a payee
+SETTLE_AFTER = 600  # seconds before an unconfirmed payment may go back to waiting: until then it could still land
 
 PROMPT = """you can move usdc for the user with the money_* tools, from their own solana wallet, within a cap
 they signed. rules:
@@ -124,6 +126,11 @@ class Plugin:
         except Exception as e:
             raise MoneyError(f"'{to}' isn't a saved payee or a solana address. save one with /money allow") from e
 
+    @staticmethod
+    def settle_help(pid: int) -> str:
+        return (f"p{pid} may have gone out, so it can't be sent again yet. check your wallet: /money paid p{pid} if it "
+                f"went out, /money unpaid p{pid} if it didn't")
+
     def names(self) -> dict:
         return {p["address"]: p["label"] for p in self.store.payees() if p.get("label")}
 
@@ -143,7 +150,8 @@ class Plugin:
         lines = [f"wallet {short(owner)}: {usd(a['balance'])} usdc",
                  f"hermes may spend: {usd(a['allowance']) if live else 'nothing (not connected)'}",
                  f"today: {usd(self.store.spent_today())} of {usd(self.money.daily_cap())} daily limit",
-                 f"rules on: {len(self.store.rules(enabled_only=True))} · waiting for you: {len(self.store.pending())}"
+                 f"rules on: {len(self.store.rules(enabled_only=True))} · waiting for you: "
+                 f"{len(self.store.pending()) + len(self.store.pending(status='sending'))}"
                  f" · open requests: {len(self.store.requests('open'))}"]
         return "\n".join(lines)
 
@@ -155,6 +163,8 @@ class Plugin:
         out += [f"p{p['id']} waiting: {usd(p['amount'])} to {self.money.name(p['payto'])}"
                 f"{' (' + p['reason'] + ')' if p['reason'] else ''}. /money approve p{p['id']}"
                 for p in self.store.pending()]
+        out += [f"p{p['id']} not confirmed: {usd(p['amount'])} to {self.money.name(p['payto'])}. {self.settle_help(p['id'])}"
+                for p in self.store.pending(status="sending")]
         out += [f"request {usd(q['amount'])} from {q['label'] or 'someone'}: open" for q in self.store.requests("open")]
         return "\n".join(out) or "no rules yet. ask hermes to set one up, then approve it with /money approve r<id>."
 
@@ -278,21 +288,42 @@ class Plugin:
                 return f"r{rid} is on: {R.describe(r, self.names())}"
             pid = self._id(target, "p")
             p = self.store.pending(pid)
+            if p and p["status"] == "sending":
+                return self.settle_help(pid)
             if not p or p["status"] != "waiting":
                 return f"nothing waiting as p{pid}"
             if cmd == "deny":
                 self.store.set_pending(pid, "denied")
                 return f"p{pid} dropped. nothing was sent"
+            self.store.put(f"sending_p{pid}", time.time())  # before the claim, so /money unpaid never sees an old time
             if not self.store.claim_pending(pid, "waiting", "sending"):  # another hermes process took it
                 return f"nothing waiting as p{pid}"
             try:
                 r = self.money.pay_now([(p["payto"], p["amount"])], p["memo"] or "", why=f"you approved p{pid}",
                                        force=True)
-            except BaseException:
+            except MaybeSent as e:  # stays 'sending' until the user settles it
+                raise MoneyError(f"{e}. {self.settle_help(pid)}") from e
+            except Exception:  # nothing went out. an interrupt is not caught, so it stays 'sending' too
                 self.store.claim_pending(pid, "sending", "waiting")
                 raise
             self.store.set_pending(pid, "paid", r.get("paid"))
             return f"sent {usd(p['amount'])} to {self.money.name(p['payto'])}. {tx_link(r['paid'])}"
+        if cmd in ("paid", "unpaid"):  # the user checked their wallet and settles a payment that may have gone out
+            pid = self._id(rest[0], "p")
+            p = self.store.pending(pid)
+            if not p or p["status"] != "sending":
+                return f"nothing to settle as p{pid}"
+            wait = self.store.get(f"sending_p{pid}", 0) + SETTLE_AFTER - time.time()
+            if cmd == "unpaid" and wait > 0:
+                return (f"too soon: p{pid} could still land. check your wallet again in {int(wait // 60) + 1} min, "
+                        f"then /money unpaid p{pid}")
+            if not self.store.claim_pending(pid, "sending", "paid" if cmd == "paid" else "waiting"):
+                return f"nothing to settle as p{pid}"
+            what = f"{usd(p['amount'])} to {self.money.name(p['payto'])}"
+            self.store.log(f"you marked p{pid} {cmd}: {what}")
+            if cmd == "paid":
+                return f"p{pid} marked paid: {what}"
+            return f"p{pid} is waiting again: {what}. /money approve p{pid} to send it, /money deny p{pid} to drop it"
         if cmd == "allow":
             addr = str(pubkey(rest[0]))
             limit = to_micro(rest[1]) if len(rest) > 1 else 0
@@ -328,6 +359,7 @@ class Plugin:
 
 HELP = """/money status · connect <cap> · revoke · rules · history
 /money approve p1|r1 · deny p1|r1 · pause r1 · delete r1
+/money paid p1 · unpaid p1 (settle a payment that may have gone out)
 /money allow <address> <auto limit> [name] · cap <daily limit>"""
 
 _ADDR = {"type": "string", "description": "a solana wallet address, or the name of a saved payee"}
