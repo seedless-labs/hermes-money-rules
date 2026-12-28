@@ -193,12 +193,39 @@ class Plugin:
                 f"to ${cap} of their usdc. nothing leaves their wallet until a rule they approve pays:\n"
                 f"{self.connect_link(cap)}")
 
+    def _send(self, p: dict, why: str, back: str, force: bool = False) -> Optional[dict]:
+        """send one held payment. it is 'sending' on disk before anything goes out, and only a clear 'not sent' moves it
+        back, so a lost reply, an interrupt or a crash leaves it for the user to settle. none if another process has it."""
+        pid = p["id"]
+        self.store.put(f"sending_p{pid}", time.time())  # before the claim, so /money unpaid never sees an old time
+        if not self.store.claim_pending(pid, "waiting", "sending"):
+            return None
+        try:
+            self.store.put(f"reserved_p{pid}", None)
+            r = self.money.pay_now([(p["payto"], p["amount"])], p["memo"] or "", why=why, force=force, pid=pid)
+        except MaybeSent as e:  # stays 'sending' until the user settles it
+            raise MoneyError(f"{e}. {self.settle_help(pid)}") from e
+        except Exception:  # nothing went out. an interrupt is not caught, so it stays 'sending' too
+            self.store.claim_pending(pid, "sending", back)
+            raise
+        if "paid" in r:
+            self.store.set_pending(pid, "paid", r["paid"])
+        else:
+            self.store.claim_pending(pid, "sending", "waiting")
+        return r
+
     def t_pay(self, to: str, amount: Any, memo: str = "") -> str:
         addr, micro = self.resolve(to), to_micro(amount)
         p = self.store.payee(addr)
         limit = int(p["auto_limit"]) if p else DEFAULT_AUTO_LIMIT
         if micro <= limit:
-            r = self.money.pay_now([(addr, micro)], memo, why="asked in chat")
+            for q in self.store.pending(status="sending"):  # the same payment may already be on its way
+                if q["payto"] == addr and q["amount"] == micro:
+                    return self.settle_help(q["id"])
+            pid = self.store.hold(addr, micro, memo, "asked in chat")
+            r = self._send(self.store.pending(pid), "asked in chat", back="failed")
+            if not r:
+                return self.settle_help(pid)
             if "paid" in r:
                 return f"paid {usd(micro)} to {self.money.name(addr)}. {tx_link(r['paid'])}"
             return f"held: over today's limit. the user approves with /money approve p{r['held'][0]}"
@@ -293,20 +320,12 @@ class Plugin:
             if not p or p["status"] != "waiting":
                 return f"nothing waiting as p{pid}"
             if cmd == "deny":
-                self.store.set_pending(pid, "denied")
+                if not self.store.claim_pending(pid, "waiting", "denied"):  # another hermes process just took it
+                    return f"p{pid} is already being sent. /money rules to see how it went"
                 return f"p{pid} dropped. nothing was sent"
-            self.store.put(f"sending_p{pid}", time.time())  # before the claim, so /money unpaid never sees an old time
-            if not self.store.claim_pending(pid, "waiting", "sending"):  # another hermes process took it
+            r = self._send(p, f"you approved p{pid}", back="waiting", force=True)
+            if not r:  # another hermes process took it
                 return f"nothing waiting as p{pid}"
-            try:
-                r = self.money.pay_now([(p["payto"], p["amount"])], p["memo"] or "", why=f"you approved p{pid}",
-                                       force=True)
-            except MaybeSent as e:  # stays 'sending' until the user settles it
-                raise MoneyError(f"{e}. {self.settle_help(pid)}") from e
-            except Exception:  # nothing went out. an interrupt is not caught, so it stays 'sending' too
-                self.store.claim_pending(pid, "sending", "waiting")
-                raise
-            self.store.set_pending(pid, "paid", r.get("paid"))
             return f"sent {usd(p['amount'])} to {self.money.name(p['payto'])}. {tx_link(r['paid'])}"
         if cmd in ("paid", "unpaid"):  # the user checked their wallet and settles a payment that may have gone out
             pid = self._id(rest[0], "p")
@@ -319,6 +338,9 @@ class Plugin:
                         f"then /money unpaid p{pid}")
             if not self.store.claim_pending(pid, "sending", "paid" if cmd == "paid" else "waiting"):
                 return f"nothing to settle as p{pid}"
+            reserved = self.store.get(f"reserved_p{pid}")
+            if cmd == "unpaid" and reserved:  # nothing went out after all: it no longer counts toward that day
+                self.store.add_spent(-reserved[1], day=reserved[0])
             what = f"{usd(p['amount'])} to {self.money.name(p['payto'])}"
             self.store.log(f"you marked p{pid} {cmd}: {what}")
             if cmd == "paid":

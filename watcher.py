@@ -72,8 +72,10 @@ class Money:
         p = self.store.payee(addr)
         return f"{p['label']} ({short(addr)})" if p and p.get("label") else addr  # not saved: show all of it
 
-    def pay_now(self, payments: list[tuple[str, int]], memo: str = "", why: str = "", force: bool = False) -> dict:
-        """pay or hold. returns {'paid': sig, 'fee'} or {'held': [ids]}. force skips the daily cap (a human said yes)."""
+    def pay_now(self, payments: list[tuple[str, int]], memo: str = "", why: str = "", force: bool = False,
+                pid: Optional[int] = None) -> dict:
+        """pay or hold. returns {'paid': sig, 'fee'} or {'held': [ids]}. force skips the daily cap (a human said yes).
+        pid is the held payment this sends, if there is one."""
         owner = self.owner()
         if not owner:
             raise MoneyError("no wallet connected yet. run /money connect <cap>")
@@ -81,22 +83,26 @@ class Money:
         new = {t for t, _ in payments if not self.client.exists(usdc_account(pubkey(t)))}
         ceiling = self.max_fee + len(new) * self.max_account_fee  # the most this run may pay the relay
         with self.lock:
+            day = self.store.today()
             # the fee counts toward the daily cap: reserve the amount plus the fee ceiling, settle to the real fee after
             if not self.store.add_spent(total + ceiling, None if force else self.daily_cap()):
-                ids = [self.store.hold(to, amt, memo, why or "over today's limit") for to, amt in payments]
+                ids = [pid] if pid else [self.store.hold(to, amt, memo, why or "over today's limit")
+                                         for to, amt in payments]
                 self.notify(f"holding {usd(total)} ({why or 'over your daily limit'}). "
                             + " ".join(f"/money approve p{i}" for i in ids) + " to send it")
                 return {"held": ids}
+            if pid:  # so /money unpaid can give back what this reserved
+                self.store.put(f"reserved_p{pid}", [day, total + ceiling])
             try:
                 r = send_pay(self.client, self.store.helper(), pubkey(owner), [(pubkey(t), m) for t, m in payments],
                              memo or None, max_fee=ceiling)
             except MaybeSent:  # it may be on chain: keep it counted
                 raise
             except Exception:  # nothing went out. an interrupt is not caught, so it stays counted too
-                self.store.add_spent(-(total + ceiling))
+                self.store.add_spent(-(total + ceiling), day=day)
                 raise
             try:
-                self.store.add_spent(int(r["fee"]) - ceiling)
+                self.store.add_spent(int(r["fee"]) - ceiling, day=day)
                 what = ", ".join(f"{usd(m)} to {self.name(t)}" for t, m in payments)
                 self.store.log(f"paid {what}" + (f" ({why})" if why else ""), r["signature"])
                 self.store.bump("paid_since_tick", total + int(r["fee"]))
