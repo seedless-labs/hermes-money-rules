@@ -32,6 +32,7 @@ then talk to hermes: "pay my landlord $500 on the 1st at 9am", "when usdc comes 
 - every payment hermes starts from chat goes through the hermes approval prompt first, whoever the payee and whatever the amount. the prompt shows the amount and the full address.
 - a payee you haven't saved with `/money allow` is always shown by its full address.
 - the relay fee has a ceiling on your side: `max_fee_usd` (default 0.05) per payment, plus `max_account_fee_usd` (default 0.60) for each recipient who has no usdc account yet, since the relay funds that account's rent. a quote over the ceiling is refused and nothing is sent.
+- if the relay never confirms a payment you approved, it can't be approved again until you check your wallet and settle it: `/money paid p1` if it went out, `/money unpaid p1` (after 10 minutes, when it can no longer land) to put it back to waiting.
 - the fee counts toward your daily cap along with the amount.
 - if several hermes processes run at once, only one watcher works at a time (`watcher.lock`) and each rule run is claimed in the database, so a rule pays once.
 
